@@ -33,6 +33,20 @@ panic markers, lead-time validation, and the before/after validation panel.
 When deployed, upload an AVI or MP4 through the sidebar because the repository
 intentionally excludes the `data/` video files.
 
+## Incident Analysis
+
+The Incident Analysis tab uses the currently selected sidebar video and
+analysis settings; it does not add another upload or video selector and does
+not replace the Live Monitor run. It reports sampled zone-occupancy,
+optical-flow speed, speed-drop, and within-zone direction-dispersion episodes
+with video timestamps, grid zones, and matching annotated frames and heatmaps.
+The downloadable JSON report includes the detected episodes and
+signal-linked preventive review suggestions.
+
+These are screening signals, not confirmed causes. Optical-flow dispersion
+cannot distinguish opposing streams from crossing motion, zone IDs are not a
+venue floor plan, and detected counts are not calibrated physical density.
+
 ## ShanghaiTech evaluation
 
 ```powershell
@@ -56,6 +70,9 @@ flowchart LR
   F --> R
   H --> UI[Streamlit dashboard]
   Z --> UI
+  F --> I[Incident Analysis signals]
+  Z --> I
+  I --> UI
 ```
 
 ## Results

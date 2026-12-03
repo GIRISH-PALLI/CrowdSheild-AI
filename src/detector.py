@@ -1,13 +1,29 @@
 """YOLO-based person detection and counting."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import cv2
 import numpy as np
 
 from . import config
+
+
+_YOLO_LOCK = Lock()
+
+
+@lru_cache(maxsize=4)
+def _shared_model(model_name: str) -> Any:
+    try:
+        from ultralytics import YOLO
+    except ImportError as exc:
+        raise RuntimeError(
+            "Ultralytics is not installed. Run the project venv install command."
+        ) from exc
+    return YOLO(model_name)
 
 
 @dataclass(frozen=True)
@@ -39,27 +55,27 @@ class PersonDetector:
 
     def _load_model(self) -> Any:
         if self._model is None:
-            try:
-                from ultralytics import YOLO
-            except ImportError as exc:
-                raise RuntimeError(
-                    "Ultralytics is not installed. Run the project venv install command."
-                ) from exc
-            self._model = YOLO(self.model_name)
+            self._model = _shared_model(self.model_name)
         return self._model
+
+    def initialize(self) -> None:
+        """Load the shared model before frame processing begins."""
+        with _YOLO_LOCK:
+            self._load_model()
 
     def predict(self, frame: np.ndarray, imgsz: int | None = None) -> list[Detection]:
         """Return person detections for a BGR OpenCV frame."""
         if frame is None or frame.size == 0:
             return []
-        results = self._load_model().predict(
-            source=frame,
-            classes=[config.YOLO_PERSON_CLASS],
-            conf=self.confidence,
-            imgsz=config.INFERENCE_WIDTH if imgsz is None else imgsz,
-            device="cpu",
-            verbose=False,
-        )
+        with _YOLO_LOCK:
+            results = self._load_model().predict(
+                source=frame,
+                classes=[config.YOLO_PERSON_CLASS],
+                conf=self.confidence,
+                imgsz=config.INFERENCE_WIDTH if imgsz is None else imgsz,
+                device="cpu",
+                verbose=False,
+            )
         detections: list[Detection] = []
         boxes = results[0].boxes if results else None
         if boxes is None:

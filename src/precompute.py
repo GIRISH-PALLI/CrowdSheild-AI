@@ -3,12 +3,14 @@
 import argparse
 from collections import OrderedDict
 from collections.abc import Sequence
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sys
+from threading import Lock
 import time
 from typing import Callable
 
@@ -19,12 +21,36 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from . import config
-from .analysis import AnalysisResult, analyze_video
+from .analysis import AnalysisResult, analyze_video, populate_movement_signals
 from .risk import RiskSnapshot
 
 
 _METADATA_KEY = b"crowdshield_metadata"
+_MOVEMENT_METADATA_KEY = b"crowdshield_movement_metadata"
 _FORMAT_VERSION = 1
+_MOVEMENT_FORMAT_VERSION = 1
+_CACHE_LOCK_GUARD = Lock()
+_CACHE_LOCKS = {}
+
+
+@contextmanager
+def _cache_path_lock(path: Path):
+    with _CACHE_LOCK_GUARD:
+        entry = _CACHE_LOCKS.get(path)
+        lock = Lock() if entry is None else entry[0]
+        users = 1 if entry is None else entry[1] + 1
+        _CACHE_LOCKS[path] = (lock, users)
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with _CACHE_LOCK_GUARD:
+            current_lock, users = _CACHE_LOCKS[path]
+            if users == 1:
+                del _CACHE_LOCKS[path]
+            else:
+                _CACHE_LOCKS[path] = (current_lock, users - 1)
 
 
 class _LazyImageSequence(Sequence[np.ndarray]):
@@ -137,6 +163,80 @@ def _decode_image(encoded: bytes) -> np.ndarray:
     return image
 
 
+def _movement_cache_path(path: Path) -> Path:
+    return path.with_name(f"{path.stem}.movement.parquet")
+
+
+def _save_movement_signals(
+    result: AnalysisResult,
+    path: Path,
+    source_hash: str,
+    config_hash: str,
+) -> None:
+    table = pa.Table.from_pydict({
+        "timestamp_seconds": result.timestamps,
+        "zone_flow_speed": [values.astype(float).tolist() for values in result.zone_flow_speed],
+        "zone_direction_conflict": [
+            values.astype(float).tolist() for values in result.zone_direction_conflict
+        ],
+        "zone_flow_direction": [
+            values.astype(float).tolist() for values in result.zone_flow_direction
+        ],
+        "zone_speed_drop": [values.astype(float).tolist() for values in result.zone_speed_drop],
+    })
+    table = table.replace_schema_metadata({
+        _MOVEMENT_METADATA_KEY: json.dumps({
+            "format_version": _MOVEMENT_FORMAT_VERSION,
+            "source_hash": source_hash,
+            "config_hash": config_hash,
+        }, separators=(",", ":")).encode("utf-8"),
+    })
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        pq.write_table(table, temporary_path, compression="zstd")
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+
+def _load_movement_signals(
+    result: AnalysisResult,
+    path: Path,
+    source_hash: str,
+    config_hash: str,
+) -> None:
+    table = pq.read_table(path)
+    raw_metadata = (table.schema.metadata or {}).get(_MOVEMENT_METADATA_KEY)
+    if raw_metadata is None:
+        raise RuntimeError(f"Movement cache metadata is missing: {path}")
+    metadata = json.loads(raw_metadata.decode("utf-8"))
+    if (
+        metadata.get("format_version") != _MOVEMENT_FORMAT_VERSION
+        or metadata.get("source_hash") != source_hash
+        or metadata.get("config_hash") != config_hash
+    ):
+        raise RuntimeError(f"Movement cache metadata did not match its source: {path}")
+    rows = table.to_pydict()
+    timestamps = np.asarray(rows["timestamp_seconds"], dtype=np.float64)
+    if not np.array_equal(timestamps, np.asarray(result.timestamps, dtype=np.float64)):
+        raise RuntimeError(f"Movement cache timeline did not match its source: {path}")
+    result.zone_flow_speed = [
+        np.asarray(values, dtype=np.float32) for values in rows["zone_flow_speed"]
+    ]
+    result.zone_direction_conflict = [
+        np.asarray(values, dtype=np.float32)
+        for values in rows["zone_direction_conflict"]
+    ]
+    result.zone_flow_direction = [
+        np.asarray(values, dtype=np.float32) for values in rows["zone_flow_direction"]
+    ]
+    result.zone_speed_drop = [
+        np.asarray(values, dtype=np.float32) for values in rows["zone_speed_drop"]
+    ]
+
+
 def _metadata(
     result: AnalysisResult,
     source_hash: str,
@@ -198,6 +298,28 @@ def save_result(
         "frames_png": [_encode_image(frame) for frame in result.frames],
         "heatmaps_png": [_encode_image(frame) for frame in result.heatmaps],
     }
+    movement_fields = (
+        "zone_flow_speed",
+        "zone_direction_conflict",
+        "zone_flow_direction",
+        "zone_speed_drop",
+    )
+    if all(len(getattr(result, field_name)) == len(result.timestamps) for field_name in movement_fields):
+        columns.update({
+            "zone_flow_speed": [
+                values.astype(float).tolist() for values in result.zone_flow_speed
+            ],
+            "zone_direction_conflict": [
+                values.astype(float).tolist()
+                for values in result.zone_direction_conflict
+            ],
+            "zone_flow_direction": [
+                values.astype(float).tolist() for values in result.zone_flow_direction
+            ],
+            "zone_speed_drop": [
+                values.astype(float).tolist() for values in result.zone_speed_drop
+            ],
+        })
     table = pa.Table.from_pandas(pd.DataFrame(columns), preserve_index=False)
     metadata = _metadata(
         result, source_hash, config_hash, profile, profile_overrides, start_time, end_time
@@ -261,6 +383,25 @@ def load_result(path: Path) -> tuple[AnalysisResult, dict[str, object]]:
         scene_boundaries=[float(value) for value in metadata["scene_boundaries"]],
         mean_flow_speed=[float(value) for value in rows["mean_flow_speed"]],
         surge_signal=[float(value) for value in rows["surge_signal"]],
+        zone_flow_speed=(
+            [np.asarray(value, dtype=np.float32) for value in rows["zone_flow_speed"]]
+            if "zone_flow_speed" in rows else []
+        ),
+        zone_direction_conflict=(
+            [
+                np.asarray(value, dtype=np.float32)
+                for value in rows["zone_direction_conflict"]
+            ]
+            if "zone_direction_conflict" in rows else []
+        ),
+        zone_flow_direction=(
+            [np.asarray(value, dtype=np.float32) for value in rows["zone_flow_direction"]]
+            if "zone_flow_direction" in rows else []
+        ),
+        zone_speed_drop=(
+            [np.asarray(value, dtype=np.float32) for value in rows["zone_speed_drop"]]
+            if "zone_speed_drop" in rows else []
+        ),
         stage_timings={key: float(value) for key, value in metadata["stage_timings"].items()},
         total_analysis_seconds=float(metadata["total_analysis_seconds"]),
         profile=str(metadata["profile"]),
@@ -277,10 +418,40 @@ def run_or_load(
     display_name: str | None = None,
     progress_event: Callable[[dict[str, object]], None] | None = None,
     force: bool = False,
+    include_movement_signals: bool = False,
 ) -> tuple[AnalysisResult, Path, bool]:
     path, source_hash, config_hash = cache_location(
         video_path, profile, start_time, end_time, profile_overrides, display_name
     )
+    with _cache_path_lock(path):
+        return _run_or_load_at_path(
+            video_path,
+            profile,
+            start_time,
+            end_time,
+            profile_overrides,
+            path,
+            source_hash,
+            config_hash,
+            progress_event,
+            force,
+            include_movement_signals,
+        )
+
+
+def _run_or_load_at_path(
+    video_path: Path,
+    profile: str,
+    start_time: float,
+    end_time: float | None,
+    profile_overrides: dict[str, int] | None,
+    path: Path,
+    source_hash: str,
+    config_hash: str,
+    progress_event: Callable[[dict[str, object]], None] | None,
+    force: bool,
+    include_movement_signals: bool,
+) -> tuple[AnalysisResult, Path, bool]:
     if path.exists() and not force:
         cache_started = time.perf_counter()
         if progress_event:
@@ -295,6 +466,32 @@ def run_or_load(
         result, metadata = load_result(path)
         if metadata["source_hash"] != source_hash or metadata["config_hash"] != config_hash:
             raise RuntimeError(f"Cache key metadata did not match its source: {path}")
+        if include_movement_signals and not all(
+            len(getattr(result, field_name)) == len(result.timestamps)
+            for field_name in (
+                "zone_flow_speed",
+                "zone_direction_conflict",
+                "zone_flow_direction",
+                "zone_speed_drop",
+            )
+        ):
+            movement_path = _movement_cache_path(path)
+            if movement_path.exists():
+                _load_movement_signals(
+                    result, movement_path, source_hash, config_hash
+                )
+            else:
+                populate_movement_signals(
+                    result,
+                    video_path,
+                    profile=profile,
+                    start_time=start_time,
+                    end_time=end_time,
+                    progress_event=progress_event,
+                )
+                _save_movement_signals(
+                    result, movement_path, source_hash, config_hash
+                )
         if progress_event:
             progress_event({
                 "stage": "Cache ready",

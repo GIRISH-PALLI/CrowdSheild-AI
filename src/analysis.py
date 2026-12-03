@@ -39,6 +39,10 @@ class AnalysisResult:
     scene_boundaries: list[float]
     mean_flow_speed: list[float]
     surge_signal: list[float]
+    zone_flow_speed: list[np.ndarray] = field(default_factory=list)
+    zone_direction_conflict: list[np.ndarray] = field(default_factory=list)
+    zone_flow_direction: list[np.ndarray] = field(default_factory=list)
+    zone_speed_drop: list[np.ndarray] = field(default_factory=list)
     stage_timings: dict[str, float] = field(default_factory=dict)
     total_analysis_seconds: float = 0.0
     profile: str = "accurate"
@@ -163,6 +167,7 @@ def analyze_video(
     all_zone_counts: list[np.ndarray] = []
     raw_speeds: list[np.ndarray] = []
     raw_conflicts: list[np.ndarray] = []
+    raw_directions: list[np.ndarray] = []
     slow_zones: list[list[str]] = []
     previous_gray = None
     last_detections = []
@@ -189,6 +194,7 @@ def analyze_video(
         fraction: float,
         samples_processed: int | None = None,
         stage_fraction: float | None = None,
+        determinate: bool = True,
     ) -> None:
         nonlocal reported_stage, reported_stage_started
         fraction = min(max(fraction, 0.0), 1.0)
@@ -196,7 +202,8 @@ def analyze_video(
             progress(fraction)
         if progress_event:
             messages = {
-                "Preparing video": "Opening the video and initializing the detector.",
+                "Preparing video": "Opening the video and loading or reusing detector weights.",
+                "Initializing detector": "Running the detector's first inference for this analysis.",
                 "Flow / detection / density": "Analyzing video frames and mapping crowd movement and zones.",
                 "Risk scoring": "Scoring sampled density and movement signals.",
                 "Complete": "Video analysis is complete.",
@@ -218,9 +225,9 @@ def analyze_video(
             progress_event({
                 "stage": stage,
                 "fraction": display_fraction,
-                "determinate": True,
+                "determinate": determinate,
                 "message": messages.get(stage, "Processing the selected video."),
-                "seconds_remaining": eta,
+                "seconds_remaining": eta if determinate else None,
                 "elapsed_seconds": now - analysis_started,
                 "frames_processed": frames_processed,
                 "frames_total": frame_limit,
@@ -233,7 +240,9 @@ def analyze_video(
                 ),
             })
 
-    report("Preparing video", 0.0)
+    report("Preparing video", 0.0, determinate=False)
+    detector.initialize()
+    first_inference = True
     while True:
         ok, raw_frame = capture.read()
         if not ok or frame_index >= end_frame:
@@ -255,9 +264,18 @@ def analyze_video(
             else relative_frame % int(detection_stride) == 0
         )
         if should_detect:
+            if first_inference:
+                report(
+                    "Initializing detector",
+                    0.0,
+                    samples_processed=len(frames),
+                    stage_fraction=0.0,
+                    determinate=False,
+                )
             last_detections = timed(
                 "detection", detector.predict, frame, imgsz=detection_imgsz
             )
+            first_inference = False
         if is_sample:
             density_started = time.perf_counter()
             zones = zone_counts(last_detections, frame.shape).reshape(-1)
@@ -272,10 +290,11 @@ def analyze_video(
             all_zone_counts.append(zones)
             raw_speeds.append(flow.speed_by_zone)
             raw_conflicts.append(flow.direction_conflict_by_zone)
+            raw_directions.append(flow.flow_direction_by_zone)
             slow_zones.append(flow.slow_zones)
             stage_timings["density"] += time.perf_counter() - density_started
         frame_index += 1
-        if frame_index % max(1, round(video_fps)) == 0:
+        if is_sample or frame_index >= end_frame:
             frame_fraction = min((frame_index - start_frame) / frame_limit, 1.0)
             report(
                 "Flow / detection / density",
@@ -294,6 +313,18 @@ def analyze_video(
     smoothed_counts = _rolling(zone_array, smoothing_window, median=True)
     smoothed_speeds = _rolling(speed_array, flow_window, median=False)
     smoothed_conflicts = _rolling(conflict_array, flow_window, median=False)
+    direction_array = np.asarray(raw_directions, dtype=np.float32)
+    smoothed_directions = np.stack([
+        _rolling(direction_array[:, :, axis], flow_window, median=False)
+        for axis in range(2)
+    ], axis=-1)
+    direction_magnitudes = np.linalg.norm(smoothed_directions, axis=2, keepdims=True)
+    smoothed_directions = np.divide(
+        smoothed_directions,
+        direction_magnitudes,
+        out=np.zeros_like(smoothed_directions),
+        where=direction_magnitudes > 1e-6,
+    )
     speed_drops = np.zeros_like(smoothed_speeds)
     if len(smoothed_speeds) > 1:
         speed_drops[1:] = np.clip(
@@ -356,27 +387,191 @@ def analyze_video(
     total_analysis_seconds = time.perf_counter() - analysis_started
     report("Complete", 1.0)
     return AnalysisResult(
-        frames,
-        heatmaps,
-        timestamps,
-        [float(np.sum(zones)) for zones in smoothed_counts],
-        [zones for zones in smoothed_counts],
-        risks,
-        slow_zones,
-        action_inputs,
-        video_fps,
-        video_fps / sample_stride,
-        len(frames) / elapsed,
-        early_warning_lead_time(
+        frames=frames,
+        heatmaps=heatmaps,
+        timestamps=timestamps,
+        counts=[float(np.sum(zones)) for zones in smoothed_counts],
+        zone_counts=[zones for zones in smoothed_counts],
+        risks=risks,
+        slow_zones=slow_zones,
+        action_inputs=action_inputs,
+        video_fps=video_fps,
+        effective_fps=video_fps / sample_stride,
+        processing_fps=len(frames) / elapsed,
+        early_warning=early_warning_lead_time(
             [risk.overall_risk for risk in risks],
             timestamps,
             config.PANIC_STARTS_S,
         ),
-        _panic_validation(timestamps, risks),
-        scene_boundaries,
-        mean_flow_speed,
-        surge_signal,
-        stage_timings,
-        total_analysis_seconds,
-        profile if not profile_overrides else f"{profile}-gentle",
+        panic_validation=_panic_validation(timestamps, risks),
+        scene_boundaries=scene_boundaries,
+        mean_flow_speed=mean_flow_speed,
+        surge_signal=surge_signal,
+        zone_flow_speed=[values.copy() for values in smoothed_speeds],
+        zone_direction_conflict=[values.copy() for values in smoothed_conflicts],
+        zone_flow_direction=[values.copy() for values in smoothed_directions],
+        zone_speed_drop=[values.copy() for values in speed_drops],
+        stage_timings=stage_timings,
+        total_analysis_seconds=total_analysis_seconds,
+        profile=profile if not profile_overrides else f"{profile}-gentle",
     )
+
+
+def populate_movement_signals(
+    result: AnalysisResult,
+    path,
+    *,
+    profile: str,
+    start_time: float = 0.0,
+    end_time: float | None = None,
+    progress_event: Callable[[dict[str, object]], None] | None = None,
+) -> None:
+    """Rebuild optical-flow signals for a legacy cache without rerunning YOLO."""
+    settings = config.ANALYSIS_PROFILES.get(profile)
+    if settings is None:
+        raise ValueError(f"Unknown analysis profile: {profile}")
+    if start_time < 0:
+        raise ValueError("start_time must be non-negative.")
+    if progress_event:
+        progress_event({
+            "stage": "Preparing movement analysis",
+            "fraction": 0.0,
+            "determinate": False,
+            "seconds_remaining": None,
+            "message": "Opening the selected video to measure optical flow only.",
+        })
+
+    capture = cv2.VideoCapture(str(path))
+    if not capture.isOpened():
+        raise RuntimeError(f"Could not open video for movement analysis: {path}")
+    try:
+        total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        video_fps = capture.get(cv2.CAP_PROP_FPS) or 25.0
+        if total <= 0:
+            raise RuntimeError(f"Could not read frame metadata for movement analysis: {path}")
+        video_duration = total / video_fps
+        selected_end = video_duration if end_time is None else min(float(end_time), video_duration)
+        if selected_end <= start_time:
+            raise ValueError("end_time must be greater than start_time and within the video.")
+        start_frame = min(total - 1, int(start_time * video_fps))
+        end_frame = min(total, int(np.ceil(selected_end * video_fps)))
+        frame_limit = max(1, end_frame - start_frame)
+        sample_stride = max(1, round(video_fps / config.ANALYSIS_SAMPLES_PER_SECOND))
+        sample_seconds = sample_stride / video_fps
+        flow_width = int(settings["flow_width"])
+        if flow_width <= 0:
+            raise ValueError("Profile flow width must be positive.")
+
+        raw_speeds: list[np.ndarray] = []
+        raw_conflicts: list[np.ndarray] = []
+        raw_directions: list[np.ndarray] = []
+        sample_timestamps: list[float] = []
+        previous_frame = None
+        frame_index = 0
+        decode_start = max(0, start_frame - 1)
+        if decode_start:
+            capture.set(cv2.CAP_PROP_POS_FRAMES, decode_start)
+            frame_index = decode_start
+        started = time.perf_counter()
+        while True:
+            ok, raw_frame = capture.read()
+            if not ok or frame_index >= end_frame:
+                break
+            if frame_index < start_frame:
+                frame_index += 1
+                continue
+            relative_frame = frame_index - start_frame
+            if relative_frame % sample_stride == 0:
+                resize_args = {
+                    "width": flow_width,
+                    "allow_upscale": profile != "accurate",
+                }
+                frame = resize_for_inference(raw_frame, **resize_args)
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                previous_gray = None
+                if previous_frame is not None:
+                    previous_resized = resize_for_inference(
+                        previous_frame, **resize_args
+                    )
+                    previous_gray = cv2.cvtColor(
+                        previous_resized, cv2.COLOR_BGR2GRAY
+                    )
+                flow = calculate_flow(previous_gray, gray, None, video_fps)
+                raw_speeds.append(flow.speed_by_zone)
+                raw_conflicts.append(flow.direction_conflict_by_zone)
+                raw_directions.append(flow.flow_direction_by_zone)
+                sample_timestamps.append(frame_index / video_fps)
+                if progress_event:
+                    frames_processed = min(frame_index - start_frame + 1, frame_limit)
+                    fraction = frames_processed / frame_limit
+                    elapsed = time.perf_counter() - started
+                    progress_event({
+                        "stage": "Measuring movement signals",
+                        "fraction": fraction,
+                        "determinate": True,
+                        "seconds_remaining": (
+                            elapsed * (1.0 - fraction) / fraction if fraction > 0 else None
+                        ),
+                        "message": "Calculating per-zone optical flow for the cached detections.",
+                        "frames_processed": frames_processed,
+                        "frames_total": frame_limit,
+                        "samples_processed": len(raw_speeds),
+                        "samples_total": len(result.timestamps),
+                        "processing_fps": frames_processed / max(elapsed, 1e-6),
+                    })
+            previous_frame = raw_frame
+            frame_index += 1
+    finally:
+        capture.release()
+
+    if len(raw_speeds) != len(result.timestamps) or not np.allclose(
+        sample_timestamps,
+        result.timestamps,
+        rtol=0.0,
+        atol=1e-6,
+    ):
+        raise RuntimeError(
+            "Movement analysis samples did not match the saved detection timeline."
+        )
+
+    speed_array = np.asarray(raw_speeds, dtype=np.float32)
+    conflict_array = np.asarray(raw_conflicts, dtype=np.float32)
+    direction_array = np.asarray(raw_directions, dtype=np.float32)
+    flow_window = max(1, round(config.FLOW_SMOOTHING_WINDOW_SECONDS / sample_seconds))
+    smoothed_speeds = _rolling(speed_array, flow_window, median=False)
+    smoothed_conflicts = _rolling(conflict_array, flow_window, median=False)
+    smoothed_directions = np.stack([
+        _rolling(direction_array[:, :, axis], flow_window, median=False)
+        for axis in range(2)
+    ], axis=-1)
+    direction_magnitudes = np.linalg.norm(smoothed_directions, axis=2, keepdims=True)
+    smoothed_directions = np.divide(
+        smoothed_directions,
+        direction_magnitudes,
+        out=np.zeros_like(smoothed_directions),
+        where=direction_magnitudes > 1e-6,
+    )
+    speed_drops = np.zeros_like(smoothed_speeds)
+    if len(smoothed_speeds) > 1:
+        speed_drops[1:] = np.clip(
+            (smoothed_speeds[:-1] - smoothed_speeds[1:])
+            / np.maximum(smoothed_speeds[:-1], 1.0),
+            0.0,
+            1.0,
+        )
+    result.zone_flow_speed = [values.copy() for values in smoothed_speeds]
+    result.zone_direction_conflict = [values.copy() for values in smoothed_conflicts]
+    result.zone_flow_direction = [values.copy() for values in smoothed_directions]
+    result.zone_speed_drop = [values.copy() for values in speed_drops]
+    if progress_event:
+        progress_event({
+            "stage": "Movement signals ready",
+            "fraction": 1.0,
+            "determinate": True,
+            "seconds_remaining": 0.0,
+            "message": "Movement signals now align with the saved detection timeline.",
+            "frames_processed": frame_limit,
+            "frames_total": frame_limit,
+            "samples_processed": len(result.timestamps),
+            "samples_total": len(result.timestamps),
+        })
