@@ -1,7 +1,6 @@
 torch
 torchvision
 ultralytics
-opencv-python-headless
 numpy
 scipy
 streamlit
