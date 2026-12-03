@@ -8,3 +8,4 @@ streamlit
 plotly
 gTTS
 pandas
+pyarrow

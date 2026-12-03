@@ -1,7 +1,9 @@
 """Real-video sampled analysis used by the reliable Streamlit demo."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import time
+from collections.abc import Sequence
+from typing import Callable
 
 import cv2
 import numpy as np
@@ -21,8 +23,8 @@ from .risk import (
 
 @dataclass
 class AnalysisResult:
-    frames: list[np.ndarray]
-    heatmaps: list[np.ndarray]
+    frames: Sequence[np.ndarray]
+    heatmaps: Sequence[np.ndarray]
     timestamps: list[float]
     counts: list[float]
     zone_counts: list[np.ndarray]
@@ -37,6 +39,9 @@ class AnalysisResult:
     scene_boundaries: list[float]
     mean_flow_speed: list[float]
     surge_signal: list[float]
+    stage_timings: dict[str, float] = field(default_factory=dict)
+    total_analysis_seconds: float = 0.0
+    profile: str = "accurate"
 
 
 def _rolling(values: np.ndarray, window: int, median: bool) -> np.ndarray:
@@ -107,14 +112,49 @@ def _panic_validation(timestamps: list[float], risks: list[RiskSnapshot]) -> lis
     return rows
 
 
-def analyze_video(path, progress=None) -> AnalysisResult:
+def analyze_video(
+    path,
+    progress: Callable[[float], None] | None = None,
+    *,
+    start_time: float = 0.0,
+    end_time: float | None = None,
+    profile: str = "accurate",
+    profile_overrides: dict[str, int] | None = None,
+    progress_event: Callable[[dict[str, object]], None] | None = None,
+) -> AnalysisResult:
+    analysis_started = time.perf_counter()
+    if profile not in config.ANALYSIS_PROFILES:
+        raise ValueError(f"Unknown analysis profile: {profile}")
+    settings = dict(config.ANALYSIS_PROFILES[profile])
+    if profile_overrides:
+        settings.update(profile_overrides)
+    if start_time < 0:
+        raise ValueError("start_time must be non-negative.")
     capture = cv2.VideoCapture(str(path))
     if not capture.isOpened():
         raise RuntimeError(f"Could not open video: {path}")
     total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
     video_fps = capture.get(cv2.CAP_PROP_FPS) or 25.0
-    stride = max(1, round(video_fps / config.ANALYSIS_SAMPLES_PER_SECOND))
-    sample_seconds = stride / video_fps
+    video_duration = total / video_fps if total else 0.0
+    end_time = video_duration if end_time is None else min(float(end_time), video_duration)
+    if end_time <= start_time:
+        capture.release()
+        raise ValueError("end_time must be greater than start_time and within the video.")
+    start_frame = min(total - 1, int(start_time * video_fps))
+    end_frame = min(total, int(np.ceil(end_time * video_fps)))
+    frame_limit = max(1, end_frame - start_frame)
+    sample_stride = max(1, round(video_fps / config.ANALYSIS_SAMPLES_PER_SECOND))
+    sample_limit = (frame_limit + sample_stride - 1) // sample_stride
+    sample_seconds = sample_stride / video_fps
+    flow_width = int(settings["flow_width"])
+    detection_imgsz = int(settings["detection_imgsz"])
+    detection_stride = settings.get("detection_stride")
+    if flow_width <= 0 or detection_imgsz <= 0:
+        capture.release()
+        raise ValueError("Profile image widths must be positive.")
+    if detection_stride is not None and int(detection_stride) <= 0:
+        capture.release()
+        raise ValueError("Profile detection_stride must be positive.")
     detector = PersonDetector()
     frames: list[np.ndarray] = []
     heatmaps: list[np.ndarray] = []
@@ -125,34 +165,123 @@ def analyze_video(path, progress=None) -> AnalysisResult:
     raw_conflicts: list[np.ndarray] = []
     slow_zones: list[list[str]] = []
     previous_gray = None
-    started = time.perf_counter()
+    last_detections = []
+    stage_timings = {"detection": 0.0, "density": 0.0, "flow": 0.0, "risk": 0.0}
+    processing_started = time.perf_counter()
     frame_index = 0
+    decode_start = max(0, start_frame - 1)
+    if decode_start:
+        capture.set(cv2.CAP_PROP_POS_FRAMES, decode_start)
+        frame_index = decode_start
+
+    def timed(stage: str, function: Callable, *args, **kwargs):
+        started = time.perf_counter()
+        try:
+            return function(*args, **kwargs)
+        finally:
+            stage_timings[stage] += time.perf_counter() - started
+
+    reported_stage: str | None = None
+    reported_stage_started = analysis_started
+
+    def report(
+        stage: str,
+        fraction: float,
+        samples_processed: int | None = None,
+        stage_fraction: float | None = None,
+    ) -> None:
+        nonlocal reported_stage, reported_stage_started
+        fraction = min(max(fraction, 0.0), 1.0)
+        if progress:
+            progress(fraction)
+        if progress_event:
+            messages = {
+                "Preparing video": "Opening the video and initializing the detector.",
+                "Flow / detection / density": "Analyzing video frames and mapping crowd movement and zones.",
+                "Risk scoring": "Scoring sampled density and movement signals.",
+                "Complete": "Video analysis is complete.",
+            }
+            now = time.perf_counter()
+            display_fraction = fraction if stage_fraction is None else min(
+                max(stage_fraction, 0.0), 1.0
+            )
+            if stage != reported_stage:
+                reported_stage = stage
+                reported_stage_started = now
+            stage_elapsed = now - reported_stage_started
+            eta = (
+                stage_elapsed * (1.0 - display_fraction) / display_fraction
+                if display_fraction > 0
+                else None
+            )
+            frames_processed = min(max(frame_index - start_frame, 0), frame_limit)
+            progress_event({
+                "stage": stage,
+                "fraction": display_fraction,
+                "determinate": True,
+                "message": messages.get(stage, "Processing the selected video."),
+                "seconds_remaining": eta,
+                "elapsed_seconds": now - analysis_started,
+                "frames_processed": frames_processed,
+                "frames_total": frame_limit,
+                "samples_processed": (
+                    len(frames) if samples_processed is None else samples_processed
+                ),
+                "samples_total": sample_limit,
+                "processing_fps": frames_processed / max(
+                    time.perf_counter() - processing_started, 1e-6
+                ),
+            })
+
+    report("Preparing video", 0.0)
     while True:
         ok, raw_frame = capture.read()
-        if not ok:
+        if not ok or frame_index >= end_frame:
             break
-        frame = resize_for_inference(raw_frame)
+        if frame_index < start_frame:
+            frame_index += 1
+            continue
+        frame = resize_for_inference(
+            raw_frame, flow_width, allow_upscale=profile != "accurate"
+        )
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        flow = calculate_flow(previous_gray, gray, None, video_fps)
+        flow = timed("flow", calculate_flow, previous_gray, gray, None, video_fps)
         previous_gray = gray
-        if frame_index % stride == 0:
-            detections = detector.predict(frame)
-            zones = zone_counts(detections, frame.shape).reshape(-1)
+        relative_frame = frame_index - start_frame
+        is_sample = relative_frame % sample_stride == 0
+        should_detect = (
+            is_sample
+            if detection_stride is None
+            else relative_frame % int(detection_stride) == 0
+        )
+        if should_detect:
+            last_detections = timed(
+                "detection", detector.predict, frame, imgsz=detection_imgsz
+            )
+        if is_sample:
+            density_started = time.perf_counter()
+            zones = zone_counts(last_detections, frame.shape).reshape(-1)
             timestamp = frame_index / video_fps
             frames.append(draw_zone_grid(
-                annotate_frame(frame, detections),
+                annotate_frame(frame, last_detections),
                 zones.reshape(config.GRID_ROWS, config.GRID_COLS),
             ))
-            heatmaps.append(heatmap_overlay(frame, density_heatmap(detections, frame.shape)))
+            heatmaps.append(heatmap_overlay(frame, density_heatmap(last_detections, frame.shape)))
             timestamps.append(timestamp)
-            counts.append(len(detections))
+            counts.append(len(last_detections))
             all_zone_counts.append(zones)
             raw_speeds.append(flow.speed_by_zone)
             raw_conflicts.append(flow.direction_conflict_by_zone)
             slow_zones.append(flow.slow_zones)
-            if progress:
-                progress(min((frame_index + 1) / max(total, 1), 1.0))
+            stage_timings["density"] += time.perf_counter() - density_started
         frame_index += 1
+        if frame_index % max(1, round(video_fps)) == 0:
+            frame_fraction = min((frame_index - start_frame) / frame_limit, 1.0)
+            report(
+                "Flow / detection / density",
+                0.82 * frame_fraction,
+                stage_fraction=frame_fraction,
+            )
     capture.release()
     if not frames:
         raise RuntimeError("The video opened but no sampled frame could be decoded.")
@@ -188,8 +317,9 @@ def analyze_video(path, progress=None) -> AnalysisResult:
     action_inputs: list[tuple[str, str, int, float, float]] = []
     mean_flow_speed: list[float] = []
     surge_signal: list[float] = []
+    report("Risk scoring", 0.82, samples_processed=0, stage_fraction=0.0)
     for index, zones in enumerate(smoothed_counts):
-        risk = engine.score(
+        risk = timed("risk", engine.score,
             zones,
             smoothed_speeds[index],
             speed_drops[index],
@@ -203,6 +333,13 @@ def analyze_video(path, progress=None) -> AnalysisResult:
         surge_signal.append(float(np.mean(risk.speed_surge)))
         maximum_zone = int(np.max(zones)) if zones.size else 0
         action_inputs.append((risk.level, risk.top_zone, maximum_zone, risk.overall_risk, timestamps[index]))
+        if index % max(1, round(len(smoothed_counts) / 20)) == 0:
+            report(
+                "Risk scoring",
+                0.82 + 0.18 * (index + 1) / len(smoothed_counts),
+                samples_processed=index + 1,
+                stage_fraction=(index + 1) / len(smoothed_counts),
+            )
     write_risk_log([
         {
             "timestamp_seconds": timestamp,
@@ -215,7 +352,9 @@ def analyze_video(path, progress=None) -> AnalysisResult:
         }
         for timestamp, risk in zip(timestamps, risks)
     ])
-    elapsed = max(time.perf_counter() - started, 1e-6)
+    elapsed = max(time.perf_counter() - processing_started, 1e-6)
+    total_analysis_seconds = time.perf_counter() - analysis_started
+    report("Complete", 1.0)
     return AnalysisResult(
         frames,
         heatmaps,
@@ -226,7 +365,7 @@ def analyze_video(path, progress=None) -> AnalysisResult:
         slow_zones,
         action_inputs,
         video_fps,
-        video_fps / stride,
+        video_fps / sample_stride,
         len(frames) / elapsed,
         early_warning_lead_time(
             [risk.overall_risk for risk in risks],
@@ -237,4 +376,7 @@ def analyze_video(path, progress=None) -> AnalysisResult:
         scene_boundaries,
         mean_flow_speed,
         surge_signal,
+        stage_timings,
+        total_analysis_seconds,
+        profile if not profile_overrides else f"{profile}-gentle",
     )

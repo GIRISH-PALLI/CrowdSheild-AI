@@ -21,6 +21,25 @@ CONFIDENCE_THRESHOLD = 0.30
 INFERENCE_WIDTH = 320
 FRAME_STRIDE = 3
 ANALYSIS_SAMPLES_PER_SECOND = 4.5
+ANALYSIS_PROFILES = {
+    "accurate": {
+        "flow_width": INFERENCE_WIDTH,
+        "detection_imgsz": INFERENCE_WIDTH,
+        "detection_stride": None,
+    },
+    "fast": {
+        "flow_width": 384,
+        "detection_imgsz": 512,
+        "detection_stride": 5,
+    },
+}
+FAST_FALLBACK_PROFILE = {
+    "flow_width": 480,
+    "detection_imgsz": 512,
+    "detection_stride": 3,
+}
+DEFAULT_ANALYSIS_PROFILE = "fast"
+MAX_UPLOAD_ANALYSIS_SECONDS = 120.0
 GRID_ROWS = 3
 GRID_COLS = 3
 HEATMAP_SIGMA = 15.0

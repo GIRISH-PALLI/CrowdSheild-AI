@@ -48,7 +48,7 @@ class PersonDetector:
             self._model = YOLO(self.model_name)
         return self._model
 
-    def predict(self, frame: np.ndarray) -> list[Detection]:
+    def predict(self, frame: np.ndarray, imgsz: int | None = None) -> list[Detection]:
         """Return person detections for a BGR OpenCV frame."""
         if frame is None or frame.size == 0:
             return []
@@ -56,7 +56,7 @@ class PersonDetector:
             source=frame,
             classes=[config.YOLO_PERSON_CLASS],
             conf=self.confidence,
-            imgsz=config.INFERENCE_WIDTH,
+            imgsz=config.INFERENCE_WIDTH if imgsz is None else imgsz,
             device="cpu",
             verbose=False,
         )
@@ -72,10 +72,14 @@ class PersonDetector:
         return detections
 
 
-def resize_for_inference(frame: np.ndarray, width: int = config.INFERENCE_WIDTH) -> np.ndarray:
-    """Resize while preserving aspect ratio and avoid enlarging small frames."""
+def resize_for_inference(
+    frame: np.ndarray,
+    width: int = config.INFERENCE_WIDTH,
+    allow_upscale: bool = False,
+) -> np.ndarray:
+    """Resize with preserved aspect ratio; optionally enlarge small frames."""
     height, current_width = frame.shape[:2]
-    if current_width <= width:
+    if current_width == width or (current_width < width and not allow_upscale):
         return frame
     new_height = max(1, round(height * width / current_width))
     return cv2.resize(frame, (width, new_height), interpolation=cv2.INTER_AREA)
